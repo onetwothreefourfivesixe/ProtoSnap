@@ -16,8 +16,13 @@ Output (default <DATA_ROOT>/cdli_urIII_fg/):
 
 Reruns resume: probed IDs and downloaded files are reused.
 
+Other ID lists work too: --id-col, --factgrid-col and --label-col name the columns, --until stops the list after that
+P-number (inclusive), and --n 0 keeps every photographed tablet in the (cut) list.
+
     python -m line_segmentation.data.ingest.download_cdli_urIII                    # first 1000
     python -m line_segmentation.data.ingest.download_cdli_urIII --n 2000 --workers 6
+    python -m line_segmentation.data.ingest.download_cdli_urIII --ids <list.csv> --id-col P_number \\
+        --factgrid-col FG_Qid --label-col designation --until P588174 --n 0 --out <DATA_ROOT>/<name>
 """
 import argparse
 import csv
@@ -77,16 +82,31 @@ def has_photo(p):
         return 'image' in r.headers.get('Content-Type', '')
 
 
+def _probe(p):
+    try:
+        return has_photo(p)
+    except RuntimeError as e:
+        print(f'{p}: probe failed, skipped this run ({e})', flush=True)
+        return None
+
+
 def fetch_image(url, dst):
     if os.path.exists(dst) and os.path.getsize(dst) > 0:
         return True
-    r = _open(url)
-    if r is None:
-        return False
-    with r:
-        if 'image' not in r.headers.get('Content-Type', ''):
+    for attempt in range(4):                          # the body can stall after the headers arrive; retry the whole GET
+        r = _open(url)
+        if r is None:
             return False
-        data = r.read()
+        try:
+            with r:
+                if 'image' not in r.headers.get('Content-Type', ''):
+                    return False
+                data = r.read()
+            break
+        except (TimeoutError, OSError) as e:
+            if attempt == 3:
+                raise RuntimeError(f'{url}: {e}')
+            time.sleep(2 * (attempt + 1))
     tmp = dst + '.part'
     with open(tmp, 'wb') as f:
         f.write(data)
@@ -136,14 +156,18 @@ def fetch_artifact(p, cache_dir):
     return d
 
 
-def read_ids(path):
+def read_ids(path, id_col='cdliID', factgrid_col='tablet', label_col='tabletLabel', until=None):
     seen, rows = set(), []
     with open(path, encoding='utf-8', newline='') as f:
         for r in csv.DictReader(f):
-            p = (r.get('cdliID') or '').strip()
+            p = (r.get(id_col) or '').strip()
             if p.startswith('P') and p not in seen:
                 seen.add(p)
-                rows.append({'p': p, 'factgrid': r.get('tablet', ''), 'label': r.get('tabletLabel', '')})
+                rows.append({'p': p, 'factgrid': r.get(factgrid_col, ''), 'label': r.get(label_col, '')})
+            if until and p == until:
+                return rows
+    if until:
+        raise SystemExit(f'{until} is not in {path}')
     return rows
 
 
@@ -151,15 +175,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--ids', default='FG_Ur3_CDLI_IDs.csv')
     ap.add_argument('--out', default=os.path.join(DATA_ROOT, 'cdli_urIII_fg'))
-    ap.add_argument('--n', type=int, default=1000, help='number of tablets with photos to collect')
+    ap.add_argument('--id-col', default='cdliID', help='column with the CDLI P-number')
+    ap.add_argument('--factgrid-col', default='tablet', help='column copied to manifest.csv as factgrid')
+    ap.add_argument('--label-col', default='tabletLabel', help='column copied to manifest.csv as label')
+    ap.add_argument('--until', help='stop the list after this P-number (inclusive)')
+    ap.add_argument('--n', type=int, default=1000, help='number of tablets with photos to collect (0: all in the list)')
     ap.add_argument('--workers', type=int, default=4, help='parallel requests (keep low; CDLI is a shared service)')
     ap.add_argument('--no-lineart', action='store_true')
     a = ap.parse_args()
 
     for sub in ('photo', 'lineart', 'artifacts'):
         os.makedirs(os.path.join(a.out, sub), exist_ok=True)
-    ids = read_ids(a.ids)
-    print(f'{len(ids)} unique IDs in {a.ids}')
+    ids = read_ids(a.ids, a.id_col, a.factgrid_col, a.label_col, a.until)
+    print(f'{len(ids)} unique IDs in {a.ids}' + (f' up to {a.until}' if a.until else ''))
+    a.n = a.n or len(ids)
 
     # 1. probe in list order, in batches, until n photographed tablets are found
     probe_path = os.path.join(a.out, 'probe.csv')
@@ -177,11 +206,13 @@ def main():
             batch = ids[i:i + a.workers * 8]
             i += len(batch)
             todo = [r['p'] for r in batch if r['p'] not in probed]
-            for p, ok in zip(todo, ex.map(has_photo, todo)):
+            for p, ok in zip(todo, ex.map(_probe, todo)):
+                if ok is None:                        # repeated network failure: not recorded, so a rerun retries it
+                    continue
                 probed[p] = ok
                 pw.writerow([p, int(ok)])
             pf.flush()
-            picked += [r for r in batch if probed[r['p']]]
+            picked += [r for r in batch if probed.get(r['p'])]
             print(f'probed {i}/{len(ids)}  with photo {min(len(picked), a.n)}/{a.n}', flush=True)
     picked = picked[:a.n]
     if len(picked) < a.n:
@@ -190,10 +221,15 @@ def main():
     # 2. download photo, line art and artifact record for each picked tablet
     def work(r):
         p = r['p']
-        ph = fetch_image(f'{BASE}/dl/photo/{p}.jpg', os.path.join(a.out, 'photo', f'{p}.jpg'))
-        la = False if a.no_lineart else fetch_image(f'{BASE}/dl/lineart/{p}_l.jpg',
-                                                    os.path.join(a.out, 'lineart', f'{p}_l.jpg'))
-        art = fetch_artifact(p, os.path.join(a.out, 'artifacts'))
+        try:
+            ph = fetch_image(f'{BASE}/dl/photo/{p}.jpg', os.path.join(a.out, 'photo', f'{p}.jpg'))
+            la = False if a.no_lineart else fetch_image(f'{BASE}/dl/lineart/{p}_l.jpg',
+                                                        os.path.join(a.out, 'lineart', f'{p}_l.jpg'))
+            art = fetch_artifact(p, os.path.join(a.out, 'artifacts'))
+        except (RuntimeError, TimeoutError, OSError, ValueError) as e:  # left out of this run; a rerun fetches it
+            print(f'{p}: download failed, rerun to retry ({e})', flush=True)
+            ph = os.path.exists(os.path.join(a.out, 'photo', f'{p}.jpg'))
+            la, art = False, None
         return r, ph, la, art
 
     rows, arts = [], []

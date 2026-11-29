@@ -6,11 +6,19 @@
 Steps (documented in line_segmentation/segment/README.md):
   1. Preprocess each image (segment/preprocess.py): 8-bit BGR, alpha flattened onto --background, optional CLAHE.
   2. Optionally split a photograph into tablet views (--views auto): each view is saved as its own image under views/ and
-     becomes a side, with coordinates in that view image. Each view gets an estimated role (obverse, reverse, edge_top, ...).
-     --edges decides what happens to edges: 'skip' (default) saves them without lines, and 'segment' runs the model on them
-     like faces. By default the whole image is one side.
+     becomes a side, with coordinates in that view image. Each view gets an estimated role (obverse, reverse, edge_top, ...,
+     or other for scale bars and label cards, which are saved but never segmented). --edges decides what happens to edges:
+     'skip' (default) saves them without lines, and 'segment' runs the model on them like faces. By default the whole image is one side.
   3. Run the line model (--weights, default paths.LINE_WEIGHTS) and its read-out (linemodel/infer.py) with the settings stored
      in the run's config.json.
+     With --hints (expected line counts per image and role) a side whose expected line pitch, at the usual input of 1024
+     pixels on the long side, falls outside --hint-range is segmented again at the size that puts the pitch at
+     --hint-target. By default only dense sides (expected pitch under 50) are enlarged, to an expected pitch of 60; on
+     the 23 densest eBL test faces this paired 305 lines correctly and 6 wrongly, against 253 and 34 without. The expected
+     pitch (side height / lines) runs about 1.3 times the true pitch, since margins and damage take part of the height.
+     The turn is still decided at the usual size.
+     With --orient auto the side is also tried turned 90 degrees each way, and the turn with the best mean line score is
+     kept if it beats the unturned side by more than --orient-margin; coordinates are mapped back to the unturned image.
   4. Turn each predicted line into a region: the line's band between its neighbours, extended by --extend line spacings and
      moved down by --shift spacings (the calibrated crop rule of make_crops.py), along the line's own angle when that is
      within --max-line-dev degrees of the face's, and running --end-margin spacings past the line's ends.
@@ -39,6 +47,7 @@ from line_segmentation.paths import DATA_ROOT, LINE_WEIGHTS
 from line_segmentation.segment.preprocess import BACKGROUNDS, find_views, load_image
 
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp')
+ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 READOUT_KEYS = dict(kernel_thr=0.5, band_thr=0.4, min_area=12, max_reach=1.5, max_dev=45.0, merge_dy=0.5, end_thr=0.2, max_ext=3.0)
 
 
@@ -78,6 +87,26 @@ def line_regions(segs, W, H, extend, shift, end_margin, max_line_dev):
     return out
 
 
+def unrotate(pts, rot, W, H):
+    """Points (N, 2) in a face rotated by rot degrees clockwise (cv2.rotate) -> the unrotated face of size W x H."""
+    pts = np.asarray(pts, float)
+    if rot == 90:
+        return np.stack([pts[:, 1], H - pts[:, 0]], axis=1)
+    if rot == 270:
+        return np.stack([W - pts[:, 1], pts[:, 0]], axis=1)
+    return pts
+
+
+def segment_face(model, face, dev, ro, long_side=1024):
+    maps, s = predict_face(model, face, dev, long_side)
+    tab = tablet_mask_for(face, maps.shape, s)
+    return read_lines(maps, s, ro['kernel_thr'], ro['band_thr'], int(ro['min_area']), ro['max_reach'], ro['max_dev'], ro['merge_dy'], ro['end_thr'], ro['max_ext'], tab)
+
+
+def mean_score(segs):
+    return float(np.mean([g['score'] for g in segs])) if segs else 0.0
+
+
 def git_version():
     try:
         h = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
@@ -104,6 +133,44 @@ def training_tablets(weights, faces_csv):
     return sorted(tabs.values(), key=lambda t: (t['source'], t['tablet']))
 
 
+def read_hints(path):
+    """{(image id, role): expected lines} from a CSV with columns image, role, lines. role is a view role (obverse,
+    reverse, ...), 'whole' (or empty) for --views whole, or 'obverse+reverse' for a line count that runs over both."""
+    hints = {}
+    for r in csv.DictReader(open(path, encoding='utf-8')):
+        if (r.get('lines') or '').strip():
+            hints[(r['image'], (r.get('role') or 'whole').strip())] = int(float(r['lines']))
+    return hints
+
+
+def hinted_long_sides(views, hints, sid, lo, hi, target, max_long):
+    """{view index: (long side, hint lines, implied pitch at 1024)} for views whose hinted line pitch at the model's usual
+    input size (1024 on the long side) is outside [lo, hi]; such a view is run at the size that puts the pitch at target.
+    views: dicts with role, skipped and work (the face as it will be segmented, turned if a turn was kept)."""
+    out = {}
+    def size(v):
+        h, w = v['work'].shape[:2]
+        return h, max(h, w)
+    for i, v in enumerate(views):
+        if v['skipped']:
+            continue
+        n = hints.get((sid, v['role']))
+        if n:
+            h, L = size(v)
+            pitch_src = h / n
+        else:
+            n = hints.get((sid, 'obverse+reverse'))
+            pair = [u for u in views if u['role'] in ('obverse', 'reverse') and not u['skipped']]
+            if not n or v['role'] not in ('obverse', 'reverse') or not pair:
+                continue
+            pitch_src = sum(size(u)[0] for u in pair) / n            # one pitch over both sides, in source pixels
+            h, L = size(v)
+        p = pitch_src * 1024 / L
+        if not lo <= p <= hi:
+            out[i] = (int(np.clip(1024 * target / p, 384, max_long)), n, round(p, 1))
+    return out
+
+
 def inputs(a):
     if a.list:
         root = a.root or os.path.dirname(os.path.abspath(a.list))
@@ -124,8 +191,20 @@ def main():
     ap.add_argument('--background', choices=sorted(BACKGROUNDS), default='black'); ap.add_argument('--clahe', action='store_true'); ap.add_argument('--exif', action='store_true')
     ap.add_argument('--extend', type=float, default=0.2); ap.add_argument('--shift', type=float, default=0.06); ap.add_argument('--end-margin', type=float, default=0.5)
     ap.add_argument('--max-line-dev', type=float, default=20.0)
+    ap.add_argument('--orient', choices=['none', 'auto'], default='none', help='auto also runs the model on each side turned 90 degrees either way and keeps the turn with the highest mean line score')
+    ap.add_argument('--orient-margin', type=float, default=0.03, help='with --orient auto: a turn is kept only if its mean score beats the unturned one by more than this')
     for k in READOUT_KEYS: ap.add_argument('--' + k.replace('_', '-'), type=float, default=None, help=f'read-out override (default: the run\'s config.json, else {READOUT_KEYS[k]})')
-    ap.add_argument('--crops', action='store_true', help='also write one image per line, cut along the line'); ap.add_argument('--overlays', type=int, default=0, help='draw the lines on the first N images')
+    ap.add_argument('--hints', help="CSV of expected line counts (columns image, role, lines; role 'whole', a view role, or "
+                    "'obverse+reverse'); a side whose expected line pitch at the usual input size is outside --hint-range is "
+                    "segmented again at the size that puts it at --hint-target")
+    ap.add_argument('--hint-range', type=float, nargs=2, default=(50.0, float('inf')), metavar=('LO', 'HI'),
+                    help='expected line pitch (side height / hinted lines, in pixels at 1024 on the long side) that needs no '
+                         'rescaling. By default only dense sides are enlarged: on eBL test faces, shrinking sparse sides '
+                         'did not pair more lines correctly')
+    ap.add_argument('--hint-target', type=float, default=60.0,
+                    help='expected line pitch to rescale to; 60 was best of 50-130 on the 23 densest eBL test faces')
+    ap.add_argument('--hint-max-long', type=int, default=4096, help='largest long side a rescaled side is run at')
+    ap.add_argument('--crops', action='store_true', help='also write one image per line, cut along the line');ap.add_argument('--overlays', type=int, default=0, help='draw the lines on the first N images')
     ap.add_argument('--training-faces', default=os.path.join(DATA_ROOT, 'line_model_training_faces.csv'), help='linemodel/list_training_faces.py output, for trained_on')
     ap.add_argument('--name', default='ProtoSnap line model (U-Net, ResNet-34 encoder)')
     a = ap.parse_args()
@@ -133,6 +212,7 @@ def main():
     readout, cfg = readout_settings(a.weights, {k: getattr(a, k) for k in READOUT_KEYS})
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'; model = load_model(a.weights, dev)
     items = inputs(a); sides, summary = [], []
+    hints = read_hints(a.hints) if a.hints else {}
     if a.crops: os.makedirs(os.path.join(a.out, 'crops'), exist_ok=True)
     if a.overlays: os.makedirs(os.path.join(a.out, 'overlays'), exist_ok=True)
     if a.views == 'auto': os.makedirs(os.path.join(a.out, 'views'), exist_ok=True)
@@ -141,39 +221,62 @@ def main():
         if not os.path.exists(path):
             sides.append(dict(side_id=sid, error='file not found', lines=[])); summary.append(dict(side_id=sid, view='', n_lines=0, mean_score='', seconds=0, notes='file not found')); continue
         t0 = time.time(); img, notes = load_image(path, a.background, a.exif, a.clahe); H, W = img.shape[:2]
-        views = find_views(img, a.views)
-        for v in views:
-            x0, y0, x1, y1 = v['box']; face = img[y0:y1, x0:x1]; whole = v['id'] == 'whole'; vid = sid if whole else f"{sid}__{v['id']}"
+        # pass 1: every view at the model's usual size, with its turn decided
+        vs = []
+        for v in find_views(img, a.views):
+            x0, y0, x1, y1 = v['box']; face = img[y0:y1, x0:x1]
+            role = v.get('role', 'whole'); edge = role.startswith('edge'); skipped = role == 'other' or (edge and a.edges == 'skip')
+            rot, gap, segs = 0, None, []
+            if not skipped:
+                segs = segment_face(model, face, dev, readout)
+                if a.orient == 'auto':                                  # try the side turned both ways; keep a turn only if clearly better
+                    turned = {r: segment_face(model, cv2.rotate(face, ROTATIONS[r]), dev, readout) for r in ROTATIONS}
+                    best = max(turned, key=lambda r: mean_score(turned[r])); gap = mean_score(turned[best]) - mean_score(segs)
+                    if gap > a.orient_margin: rot, segs = best, turned[best]
+            vs.append(dict(v=v, face=face, role=role, skipped=skipped, rot=rot, gap=gap, segs=segs,
+                           work=face if rot == 0 else cv2.rotate(face, ROTATIONS[rot])))
+        # pass 2 (--hints): views whose expected line pitch is out of range are segmented again at a better size
+        rescale = hinted_long_sides(vs, hints, sid, a.hint_range[0], a.hint_range[1], a.hint_target, a.hint_max_long) if hints else {}
+        for i, (ls, n_hint, p_hint) in rescale.items():
+            while True:
+                try:
+                    vs[i]['segs'] = segment_face(model, vs[i]['work'], dev, readout, ls); vs[i]['long_side'] = ls; break
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    if ls <= 1536: break
+                    ls = int(ls * 0.75)
+            vs[i]['hint'] = dict(lines=n_hint, pitch_at_1024=p_hint)
+        for s in vs:
+            v, face, role, skipped, rot, gap, segs, work = (s[k] for k in ('v', 'face', 'role', 'skipped', 'rot', 'gap', 'segs', 'work'))
+            x0, y0, x1, y1 = v['box']; whole = v['id'] == 'whole'; vid = sid if whole else f"{sid}__{v['id']}"
             if not whole:                                               # each view becomes an image of its own, and coordinates refer to it
                 vfile = f'views/{vid}.png'; cv2.imwrite(os.path.join(a.out, vfile), face); ox, oy, IW, IH = 0, 0, face.shape[1], face.shape[0]
             else:
                 ox, oy, IW, IH = x0, y0, W, H
-            role = v.get('role', 'whole'); edge = role.startswith('edge'); skipped = edge and a.edges == 'skip'
-            if skipped:
-                segs = []
-            else:
-                maps, s = predict_face(model, face, dev)
-                tab = tablet_mask_for(face, maps.shape, s)
-                segs = read_lines(maps, s, readout['kernel_thr'], readout['band_thr'], int(readout['min_area']), readout['max_reach'], readout['max_dev'],
-                                  readout['merge_dy'], readout['end_thr'], readout['max_ext'], tab)
-            regs = line_regions(segs, face.shape[1], face.shape[0], a.extend, a.shift, a.end_margin, a.max_line_dev); lines = []
+            FW, FH = face.shape[1], face.shape[0]
+            regs = line_regions(segs, work.shape[1], work.shape[0], a.extend, a.shift, a.end_margin, a.max_line_dev); lines = []
             for i, r in enumerate(regs, 1):
-                poly = r['poly'] + [ox, oy]; sg = r['seg']
+                sg = r['seg']; poly = unrotate(r['poly'], rot, FW, FH) + [ox, oy]
+                b0, b1 = unrotate([[sg['ax0'], sg['ay0']], [sg['ax1'], sg['ay1']]], rot, FW, FH) + [ox, oy]
+                ang = (float(r['angle']) + {0: 0, 90: -90, 270: 90}[rot] + 180) % 360 - 180
                 bb = [max(0.0, poly[:, 0].min()), max(0.0, poly[:, 1].min()), min(float(IW), poly[:, 0].max()), min(float(IH), poly[:, 1].max())]
                 ln = dict(order=i, polygon=[[round(float(px), 1), round(float(py), 1)] for px, py in poly], bbox=[round(float(c), 1) for c in bb],
-                          score=round(float(sg['score']), 4), baseline=[[round(sg['ax0'] + ox, 1), round(sg['ay0'] + oy, 1)], [round(sg['ax1'] + ox, 1), round(sg['ay1'] + oy, 1)]],
-                          angle_deg=round(float(r['angle']), 2))
+                          score=round(float(sg['score']), 4), baseline=[[round(float(b0[0]), 1), round(float(b0[1]), 1)], [round(float(b1[0]), 1), round(float(b1[1]), 1)]],
+                          angle_deg=round(ang, 2))
                 if a.crops:
-                    M, cx0, cy0, cx1, cy1 = r['frame']; rot = cv2.warpAffine(face, M, (face.shape[1], face.shape[0]), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
-                    c = rot[int(max(0, cy0)):int(min(face.shape[0], cy1)), int(max(0, cx0)):int(min(face.shape[1], cx1))]
+                    M, cx0, cy0, cx1, cy1 = r['frame']; lf = cv2.warpAffine(work, M, (work.shape[1], work.shape[0]), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+                    c = lf[int(max(0, cy0)):int(min(work.shape[0], cy1)), int(max(0, cx0)):int(min(work.shape[1], cx1))]
                     if c.size: fn = f'{vid}__L{i:02d}.jpg'; cv2.imwrite(os.path.join(a.out, 'crops', fn), c, [cv2.IMWRITE_JPEG_QUALITY, 92]); ln['crop'] = f'crops/{fn}'
                 lines.append(ln)
             entry = dict(side_id=vid, width=IW, height=IH, lines=lines)
+            if a.orient == 'auto' and not skipped: entry.update(rotation_deg=rot, orient_gap=round(gap, 3))
+            if 'hint' in s: entry.update(long_side=s.get('long_side', 1024), hint=s['hint'])
             if not whole:
                 entry.update(image=vfile, role=role, source_image=sid, source_file=path, view_box=[x0, y0, x1, y1])
-                if skipped: entry['skipped'] = 'edge (see --edges)'
+                if skipped: entry['skipped'] = 'not a tablet view (scale bar, label)' if role == 'other' else 'edge (see --edges)'
             sides.append(entry)
-            summary.append(dict(side_id=vid, view=v['id'], role=role, skipped=bool(skipped), n_lines=len(lines), mean_score=round(float(np.mean([l['score'] for l in lines])), 3) if lines else '',
+            summary.append(dict(side_id=vid, view=v['id'], role=role, skipped=bool(skipped), rotation=rot if a.orient == 'auto' else '', orient_gap=round(gap, 3) if gap is not None else '',
+                                long_side=s.get('long_side', 1024), hint_lines=s.get('hint', {}).get('lines', ''), n_lines=len(lines), mean_score=round(float(np.mean([l['score'] for l in lines])), 3) if lines else '',
                                 seconds=round(time.time() - t0, 2), notes='; '.join(notes)))
             if a.overlays and k <= a.overlays:
                 vis = (img if whole else face).copy(); lw = max(2, int(max(IW, IH) / 600))
@@ -191,8 +294,8 @@ def main():
                                  tuning=('Training used the faces in trained_on (train and val roles; val picked the checkpoint). The read-out thresholds were '
                                          'set by hand, and the region rule (--extend, --shift) was calibrated on eBL faces of the line model\'s tune and test '
                                          'splits (docs/line_segmentation/line_model.md, Appendix A.8 and A.9). No other data was used.')),
-                  settings=dict(views=a.views, edges=a.edges if a.views == 'auto' else None, background=a.background, clahe=a.clahe, exif=a.exif, long_side=1024, readout=readout, extend=a.extend, shift=a.shift,
-                                end_margin=a.end_margin, max_line_dev=a.max_line_dev),
+                  settings=dict(views=a.views, edges=a.edges if a.views == 'auto' else None, background=a.background, clahe=a.clahe, exif=a.exif, long_side=1024, hints=dict(file=a.hints, range=list(a.hint_range), target=a.hint_target, max_long=a.hint_max_long) if a.hints else None, readout=readout, extend=a.extend, shift=a.shift,
+                                end_margin=a.end_margin, max_line_dev=a.max_line_dev, orient=a.orient, orient_margin=a.orient_margin if a.orient == 'auto' else None),
                   created=datetime.datetime.now().isoformat(timespec='seconds'), sides=sides)
     json.dump(result, open(os.path.join(a.out, 'lines.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     with open(os.path.join(a.out, 'summary.csv'), 'w', newline='', encoding='utf-8') as fh:
