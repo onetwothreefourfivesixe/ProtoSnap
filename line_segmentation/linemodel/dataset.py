@@ -7,6 +7,8 @@ Index (build_index):
            crops) -- minus a validation slice. The authors' Heidelberg test faces are never included.
   val    = val_frac of the training tablets (by tablet), used for model selection
   test faces are never included; evaluation runs through infer.py + the Phase 5 evaluators.
+cdli_items: CDLI faces labelled from transliteration-confirmed predictions (data/truth/cdli_pseudo_labels.py), added
+  by train.py --cdli-faces on top of the faces above, with their own tablet split.
 Windows: the face is resized so its long side is `long_side` x a random scale in [0.5, 2], a random `win` square is
 cut (biased to contain lines), photometric jitter and background polarity swap are applied, and the five target maps
 are painted from the transformed segments at stride 4.
@@ -32,6 +34,22 @@ def heidelberg_items(split='train'):
         segs = polyline_segments([np.array(v) for _, v in sorted(lines.items(), key=lambda kv: int(kv[0]))])
         if segs: items.append(dict(face=f'{tab}__s{si}', tablet='heid-' + re.sub(r'(Vs|Rs)$', '', tab), file=f, source='heid-NA', segments=segs))
     return items
+
+
+def cdli_items(faces_csvs, val_frac=0.1, seed=0):
+    """Line labels written by data/truth/cdli_pseudo_labels.py (faces.csv + lines/<face>.csv in the eBL truth format),
+    split by tablet into (train, val) with their own seeded split, so that adding them leaves the other faces' split as
+    it was. No height targets (no sign boxes)."""
+    items = []
+    for faces_csv in ([faces_csvs] if isinstance(faces_csvs, str) else faces_csvs):     # e.g. automatic + hand labels
+        root = os.path.dirname(os.path.abspath(faces_csv))
+        for f in csv.DictReader(open(faces_csv, encoding='utf-8')):
+            lp = os.path.join(root, 'lines', f['face'] + '.csv')
+            if os.path.exists(lp) and os.path.exists(f['file']):
+                items.append(dict(face=f['face'], tablet=f['tablet'], file=f['file'], source=f['source'], segments=read_segments(lp)))
+    tablets = sorted({it['tablet'] for it in items}); random.Random(seed).shuffle(tablets)
+    val_t = set(tablets[:max(1, int(round(val_frac * len(tablets))))]) if val_frac > 0 and len(tablets) > 1 else set()
+    return [it for it in items if it['tablet'] not in val_t], [it for it in items if it['tablet'] in val_t]
 
 
 def build_index(min_cov=0.9, val_frac=0.1, seed=0, include_oa=True, include_heidelberg=False, include_heights=False):

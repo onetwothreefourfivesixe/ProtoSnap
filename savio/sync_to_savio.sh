@@ -32,6 +32,9 @@ awk -F, 'NR==FNR { if (FNR==1) { for (i=1;i<=NF;i++) { if ($i=="face_id") c=i; i
          FNR==1 { for (i=1;i<=NF;i++) { if ($i=="face") a=i; if ($i=="file") b=i } next } ($a in ok) { print $b }' \
     "$OA/ground_truth/labels.csv" "$OA/prepared/faces_accepted.csv" > "$LIST"
 R --files-from="$LIST" ./ "$DST/"
+# fine-tuning (savio/finetune.sbatch): run 6's weights and face list, and the CDLI label faces
+R ./weights/linemodel/run6_heights_s1/model.pt ./weights/linemodel/run6_heights_s1/config.json \
+   ./weights/linemodel/run6_heights_s1/training_faces.csv ./tablet_data/cdli_priority_located/pseudo_labels "$DST/"
 # existing trained weights, for inference without retraining
 R ./weights/linemodel/run3_full_s0/model.pt ./weights/linemodel/run3_full_s0/config.json "$DST/"
 echo "synced to $DST"

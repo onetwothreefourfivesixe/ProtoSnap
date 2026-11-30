@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CDLI Line Editor</title>
+<style>
+  :root {
+    --bg: #f4f3ef; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a64; --line: #e2e0d8;
+    --accent: #c2410c; --ok: #15803d; --warn: #b45309; --sel: #2563eb; --stage: #1b1b1a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display: grid; grid-template-rows: auto minmax(0, 1fr); }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 14px; background: var(--panel);
+           border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; font-weight: 650; }
+  .side { font-family: ui-monospace, Menlo, Consolas, monospace; font-weight: 600; }
+  .pill { padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #eeece6; color: var(--muted); }
+  .pill.done { background: #dcfce7; color: var(--ok); } .pill.skip { background: #fef3c7; color: var(--warn); }
+  .pill.marked { background: #d1fae5; color: #047857; } .pill.none { background: #e0e7ff; color: #3730a3; }
+  button.on { background: #047857; color: #fff; border-color: #047857; }
+  .spacer { flex: 1; }
+  button { font: inherit; padding: 5px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel);
+           color: var(--ink); cursor: pointer; }
+  button:hover { border-color: #c9c6bb; } button.primary { background: var(--ok); color: #fff; border-color: var(--ok); }
+  button.warn { color: var(--warn); }
+  kbd { font: 11px ui-monospace, Menlo, Consolas, monospace; padding: 1px 5px; border: 1px solid var(--line);
+        border-bottom-width: 2px; border-radius: 4px; background: #faf9f6; }
+  main { display: grid; grid-template-columns: 1fr 380px; min-height: 0; }
+  #stage { position: relative; background: var(--stage); overflow: hidden; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  #saved { position: absolute; right: 10px; top: 8px; color: #d6d3c8; font-size: 12px; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .block { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .count { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .count.match { color: var(--ok); } .count.off { color: var(--accent); }
+  .sub { color: var(--muted); font-size: 12px; }
+  #atf { overflow: auto; flex: 1; padding: 6px 0; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
+  #atf div { padding: 2px 14px; display: grid; grid-template-columns: 3.2em 1fr; gap: 6px; }
+  #atf div.hl { background: #dbeafe; }
+  #atf b { color: var(--muted); font-weight: 500; }
+  #list { display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 14px; border-top: 1px solid var(--line); max-height: 120px; overflow: auto; }
+  #list span { width: 14px; height: 14px; border-radius: 3px; background: #e7e5de; cursor: pointer; }
+  #list span.done { background: var(--ok); } #list span.skip { background: #f59e0b; } #list span.cur { outline: 2px solid var(--sel); }
+  textarea { width: 100%; font: inherit; font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 5px; resize: vertical; }
+  .help { font-size: 12px; color: var(--muted); line-height: 1.9; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CDLI Line Editor</h1>
+  <span class="side" id="sid">…</span>
+  <span class="pill" id="status">todo</span>
+  <span class="pill" id="colpill">columns: ?</span>
+  <span class="sub" id="meta"></span>
+  <span class="spacer"></span>
+  <span class="sub" id="progress"></span>
+  <button id="prev" title="P">◀ Prev</button>
+  <button id="next" title="N">Next ▶</button>
+  <button id="mode" title="V">Mark dividers</button>
+  <button id="nocols" title="C">No columns</button>
+  <button id="reset" class="warn" title="R">Reset to model</button>
+  <button id="skip" class="warn" title="X">Skip</button>
+  <button id="done" class="primary" title="D">Done</button>
+</header>
+<main>
+  <div id="stage"><canvas id="cv"></canvas><div id="saved"></div></div>
+  <aside>
+    <div class="block">
+      <div class="count" id="count">0 / 0</div>
+      <div class="sub" id="countnote">lines marked / transliteration lines</div>
+    </div>
+    <div class="block help">
+      <b>Mark the centre line of every written line you can see</b>, from its first to its last sign. The count is a guide,
+      not a target: the transliteration may include lines on edges or on parts not in this photo, and a draft
+      transliteration's numbered lines are not always the tablet's lines (several short entries can share one).
+      If the view is not a single tablet side, or you cannot tell the lines apart, press Skip.<br>
+      Drag on empty space: add a line · drag a line's end or body: move · click: select<br>
+      <kbd>Del</kbd> remove · <kbd>Z</kbd> undo · <kbd>R</kbd> reset · <kbd>F</kbd> fit · <kbd>H</kbd> hide lines<br>
+      Wheel: zoom · right- or middle-drag: pan · <kbd>D</kbd> done · <kbd>X</kbd> skip · <kbd>N</kbd>/<kbd>P</kbd> next/prev<br>
+      <b>Columns</b>: if the side is written in columns whose rows are independent, press <kbd>V</kbd> and drag a divider
+      (green) between each pair of columns, top to bottom; <kbd>V</kbd> again returns to lines. If it has no such columns,
+      press <kbd>C</kbd>. Mark this on every side you look at: sides without columns teach as much as sides with them.
+    </div>
+    <div class="block"><textarea id="note" rows="2" placeholder="Note (optional): damage, unsure lines, wrong view…"></textarea></div>
+    <div id="atf"></div>
+    <div id="list"></div>
+  </aside>
+</main>
+<script>
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let tasks = [], cur = 0, task = null, img = new Image(), lines = [], status = 'todo', sel = -1, undo = [];
+let dividers = [], colState = 'unknown', mode = 'lines';
+const arr = () => mode === 'divider' ? dividers : lines;
+let view = { s: 1, ox: 0, oy: 0 }, drag = null, showLines = true, saveTimer = null;
+
+const $ = id => document.getElementById(id);
+const toScreen = (x, y) => [x * view.s + view.ox, y * view.s + view.oy];
+const toImage = (x, y) => [(x - view.ox) / view.s, (y - view.oy) / view.s];
+const midY = l => (l[1] + l[3]) / 2;
+
+async function load() {
+  tasks = await (await fetch('/api/tasks')).json();
+  const h = decodeURIComponent(location.hash.slice(1));
+  let i = tasks.findIndex(t => t.side === h);
+  if (i < 0) i = tasks.findIndex(t => !t.saved || t.saved.status === 'todo');
+  open(Math.max(0, i));
+}
+
+async function flush() {                     // write any pending change of the current side before leaving it
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; await save(); }
+}
+async function open(i) {
+  if (task) await flush();
+  cur = (i + tasks.length) % tasks.length; task = tasks[cur];
+  location.hash = task.side;
+  const s = task.saved;
+  lines = (s ? s.lines : task.lines).map(l => l.slice());
+  status = s ? s.status : 'todo'; $('note').value = s ? (s.note || '') : '';
+  dividers = (s && s.dividers ? s.dividers : []).map(l => l.slice()); colState = s && s.columns ? s.columns : 'unknown';
+  mode = task.review === 'columns' && !(s && s.columns && s.columns !== 'unknown') ? 'divider' : 'lines';
+  sel = -1; undo = [];
+  img = new Image(); img.onload = () => { fit(); draw(); }; img.src = '/' + task.img;
+  render();
+}
+
+function fit() {
+  const r = cv.getBoundingClientRect(), pad = 20;
+  view.s = Math.min((r.width - 2 * pad) / task.w, (r.height - 2 * pad) / task.h);
+  view.ox = (r.width - task.w * view.s) / 2; view.oy = (r.height - task.h * view.s) / 2;
+}
+
+function resize() {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  cv.width = r.width * d; cv.height = r.height * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+  if (task) { fit(); draw(); }
+}
+
+function columnOf(l) {                       // 0 = left of every divider; dividers extended over the height
+  const xm = (l[0] + l[2]) / 2, ym = midY(l);
+  return dividers.filter(d => xm > d[0] + (d[2] - d[0]) * (ym - d[1]) / ((d[3] - d[1]) || 1)).length;
+}
+function order() {                           // reading order: down each column in turn (left to right), else top to bottom
+  return lines.map((l, i) => i).sort((a, b) => (columnOf(lines[a]) - columnOf(lines[b])) || (midY(lines[a]) - midY(lines[b])));
+}
+
+function draw() {
+  const r = cv.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  if (!img.complete) return;
+  ctx.drawImage(img, view.ox, view.oy, task.w * view.s, task.h * view.s);
+  if (!showLines) return;
+  const ord = order(), rank = {}; ord.forEach((li, k) => rank[li] = k + 1);
+  ctx.globalAlpha = mode === 'divider' ? 0.35 : 1;
+  lines.forEach((l, i) => {
+    const [a, b] = toScreen(l[0], l[1]), [c, d] = toScreen(l[2], l[3]), on = mode === 'lines' && i === sel;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = on ? 6 : 5;
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke();
+    ctx.strokeStyle = on ? '#60a5fa' : '#fb923c'; ctx.lineWidth = on ? 3.5 : 2.5;
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke();
+    for (const [x, y] of [[a, b], [c, d]]) {
+      ctx.fillStyle = on ? '#60a5fa' : '#fb923c'; ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, y, on ? 6 : 4.5, 0, 7); ctx.fill(); ctx.stroke();
+    }
+    ctx.font = '600 12px system-ui'; ctx.fillStyle = '#111'; const tx = a - 26, ty = b + 4;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fillRect(tx - 3, ty - 11, 22, 15);
+    ctx.fillStyle = on ? '#1d4ed8' : '#9a3412'; ctx.fillText(String(rank[i]).padStart(2, ' '), tx, ty);
+  });
+  ctx.globalAlpha = 1;
+  dividers.forEach((l, i) => {
+    const [a, b] = toScreen(l[0], l[1]), [c, d] = toScreen(l[2], l[3]), on = mode === 'divider' && i === sel;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = on ? 7 : 6;
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke();
+    ctx.strokeStyle = on ? '#6ee7b7' : '#10b981'; ctx.lineWidth = on ? 4 : 3;
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke();
+    for (const [x, y] of [[a, b], [c, d]]) {
+      ctx.fillStyle = '#10b981'; ctx.strokeStyle = '#111'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, y, on ? 6.5 : 5, 0, 7); ctx.fill(); ctx.stroke();
+    }
+  });
+  if (drag && drag.kind === 'new') {
+    const [a, b] = toScreen(drag.x0, drag.y0), [c, d] = toScreen(drag.x1, drag.y1);
+    ctx.setLineDash([6, 4]); ctx.strokeStyle = mode === 'divider' ? '#34d399' : '#a7f3d0'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke(); ctx.setLineDash([]);
+  }
+}
+
+function render() {
+  $('sid').textContent = task.side;
+  $('status').textContent = status; $('status').className = 'pill ' + status;
+  const ac = task.atf_columns > 1 ? ` (transliteration: ${task.atf_columns})` : '';
+  $('colpill').textContent = (colState === 'marked' ? `columns: ${dividers.length + 1}` : colState === 'none' ? 'no columns' : 'columns: ?') + ac;
+  $('colpill').className = 'pill ' + colState;
+  $('mode').classList.toggle('on', mode === 'divider'); $('mode').textContent = mode === 'divider' ? 'Marking dividers' : 'Mark dividers';
+  $('nocols').classList.toggle('on', colState === 'none');
+  const why = { '@column': 'transliteration marks columns', detector: 'detector saw a divider', pieces: 'lines in side-by-side pieces',
+                ratio: 'many more transliteration lines than found', ordinary: 'ordinary side', included: 'asked for' }[task.why];
+  $('meta').textContent = `${task.role}${task.rotation_deg ? ', turned ' + task.rotation_deg + '°' : ''}${task.dense ? ', dense' : ''} · model found ${task.n_pred}${why ? ' · in the list because: ' + why : ''}`;
+  const done = tasks.filter((t, i) => (i === cur ? status : (t.saved && t.saved.status)) === 'done').length;
+  $('progress').textContent = `${cur + 1} / ${tasks.length} · ${done} done`;
+  const running = task.atf_scope === 'running', n = lines.length, m = task.n_atf;
+  $('count').textContent = running ? `${n} marked` : `${n} / ${m}`;
+  $('count').className = 'count ' + (running ? '' : (n === m ? 'match' : 'off'));
+  $('countnote').textContent = running
+    ? `The transliteration numbers ${m} lines straight through the whole tablet (obverse, edges and reverse), so it gives no count for this side.`
+    : 'lines marked / transliteration lines given for this side';
+  const ord = order(), k = mode === 'lines' && sel >= 0 ? ord.indexOf(sel) : -1;
+  $('atf').innerHTML = task.atf.map((a, i) =>
+    `<div class="${!running && i === k ? 'hl' : ''}"><b>${esc(a[0])}</b><span>${esc(a[1])}</span></div>`).join('');
+  $('list').innerHTML = tasks.map((t, i) => {
+    const st = i === cur ? status : (t.saved ? t.saved.status : 'todo');
+    return `<span class="${st}${i === cur ? ' cur' : ''}" title="${t.side}" data-i="${i}"></span>`;
+  }).join('');
+  draw();
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function changed() {
+  if (dividers.length) colState = 'marked'; else if (colState === 'marked') colState = 'unknown';
+  render();
+  clearTimeout(saveTimer); $('saved').textContent = 'saving…';
+  saveTimer = setTimeout(() => { saveTimer = null; save(); }, 400);
+}
+async function save() {
+  const t = task, body = { status, note: $('note').value, lines: lines.map(l => l.slice()),
+                           dividers: dividers.map(l => l.slice()), columns: colState };
+  try {
+    const r = await fetch('/api/save/' + encodeURIComponent(t.side), { method: 'POST', body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status);
+    t.saved = body; $('saved').textContent = 'saved';
+  } catch (e) { $('saved').textContent = 'NOT SAVED: is the server running?'; }
+}
+function push() { undo.push(JSON.stringify({ lines, dividers, colState })); if (undo.length > 100) undo.shift(); }
+
+function hit(sx, sy) {
+  let best = null;
+  arr().forEach((l, i) => {
+    const [a, b] = toScreen(l[0], l[1]), [c, d] = toScreen(l[2], l[3]);
+    for (const [e, x, y] of [[0, a, b], [1, c, d]]) {
+      const dd = Math.hypot(sx - x, sy - y);
+      if (dd < 9 && (!best || dd < best.d)) best = { i, kind: 'end', e, d: dd };
+    }
+    const vx = c - a, vy = d - b, L = vx * vx + vy * vy || 1;
+    const t = Math.max(0, Math.min(1, ((sx - a) * vx + (sy - b) * vy) / L));
+    const dd = Math.hypot(sx - (a + t * vx), sy - (b + t * vy));
+    if (dd < 7 && (!best || (best.kind !== 'end' && dd < best.d))) best = { i, kind: 'body', d: dd };
+  });
+  return best;
+}
+
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('mousedown', e => {
+  const r = cv.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (e.button === 1 || e.button === 2) { drag = { kind: 'pan', sx, sy, ox: view.ox, oy: view.oy }; return; }
+  const h = showLines ? hit(sx, sy) : null, [ix, iy] = toImage(sx, sy);
+  if (h) { push(); sel = h.i; drag = { ...h, ix, iy, orig: arr()[h.i].slice(), moved: false }; render(); }
+  else drag = { kind: 'new', x0: ix, y0: iy, x1: ix, y1: iy, sx, sy };
+});
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  const r = cv.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top, [ix, iy] = toImage(sx, sy);
+  if (drag.kind === 'pan') { view.ox = drag.ox + sx - drag.sx; view.oy = drag.oy + sy - drag.sy; draw(); return; }
+  if (drag.kind === 'new') { drag.x1 = ix; drag.y1 = iy; draw(); return; }
+  const l = arr()[drag.i], o = drag.orig, dx = ix - drag.ix, dy = iy - drag.iy; drag.moved = true;
+  if (drag.kind === 'end') { l[2 * drag.e] = o[2 * drag.e] + dx; l[2 * drag.e + 1] = o[2 * drag.e + 1] + dy; }
+  else { l[0] = o[0] + dx; l[1] = o[1] + dy; l[2] = o[2] + dx; l[3] = o[3] + dy; }
+  draw();
+});
+window.addEventListener('mouseup', e => {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (d.kind === 'pan') return;
+  if (d.kind === 'new') {
+    const r = cv.getBoundingClientRect(), len = Math.hypot(e.clientX - r.left - d.sx, e.clientY - r.top - d.sy);
+    if (len > 12) {
+      push(); let l = [d.x0, d.y0, d.x1, d.y1];
+      if (mode === 'divider' ? l[3] < l[1] : l[2] < l[0]) l = [l[2], l[3], l[0], l[1]];   // dividers top first, lines left first
+      arr().push(l.map(v => Math.round(v * 10) / 10)); sel = arr().length - 1; changed();
+    } else { sel = -1; render(); }
+    return;
+  }
+  if (d.moved) {
+    const A = arr(), l = A[d.i];
+    if (mode === 'divider' ? l[3] < l[1] : l[2] < l[0]) A[d.i] = [l[2], l[3], l[0], l[1]];
+    changed();
+  }
+  else undo.pop();
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top, [ix, iy] = toImage(sx, sy);
+  view.s = Math.max(0.05, Math.min(20, view.s * Math.exp(-e.deltaY * 0.0015)));
+  view.ox = sx - ix * view.s; view.oy = sy - iy * view.s; draw();
+}, { passive: false });
+
+async function setStatus(st, next) { status = st; changed(); await flush(); if (next) open(cur + 1); }
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'TEXTAREA') return;
+  const k = e.key.toLowerCase();
+  if ((k === 'delete' || k === 'backspace') && sel >= 0) { push(); arr().splice(sel, 1); sel = -1; changed(); e.preventDefault(); }
+  else if (k === 'z') { if (undo.length) { const u = JSON.parse(undo.pop()); lines = u.lines; dividers = u.dividers; colState = u.colState; sel = -1; changed(); } }
+  else if (k === 'v') toggleMode();
+  else if (k === 'c') noColumns();
+  else if (k === 'r') resetModel();
+  else if (k === 'f') { fit(); draw(); }
+  else if (k === 'h') { showLines = !showLines; draw(); }
+  else if (k === 'd') setStatus('done', true);
+  else if (k === 'x') setStatus('skip', true);
+  else if (k === 'n' || k === 'arrowright') open(cur + 1);
+  else if (k === 'p' || k === 'arrowleft') open(cur - 1);
+  else if (k === 'escape') { sel = -1; render(); }
+});
+function toggleMode() { mode = mode === 'divider' ? 'lines' : 'divider'; sel = -1; render(); }
+function noColumns() {
+  if (dividers.length && !confirm('Remove the dividers and mark this side as having no columns?')) return;
+  push(); dividers = []; colState = colState === 'none' ? 'unknown' : 'none'; sel = -1; changed();
+}
+function resetModel() { if (confirm('Replace the marks on this side with the model\'s lines?')) { push(); lines = task.lines.map(l => l.slice()); sel = -1; changed(); } }
+$('prev').onclick = () => open(cur - 1); $('next').onclick = () => open(cur + 1);
+$('done').onclick = () => setStatus('done', true);
+$('skip').onclick = () => setStatus('skip', true);
+$('reset').onclick = resetModel;
+$('mode').onclick = toggleMode; $('nocols').onclick = noColumns;
+$('note').addEventListener('input', () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => { saveTimer = null; save(); }, 600); });
+$('list').addEventListener('click', e => { if (e.target.dataset.i) open(+e.target.dataset.i); });
+window.addEventListener('resize', resize);
+resize(); load();
+</script>
+</body>
+</html>

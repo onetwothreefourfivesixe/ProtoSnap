@@ -26,13 +26,13 @@ moving the data, `python -m line_segmentation.paths --rewrite <old-prefix>/` re-
 | folder | stage | modules |
 |---|---|---|
 | `linemodel/` | line model (phase 7) | `targets.py`, `dataset.py`, `model.py` (U-Net, ResNet-34 encoder), `train.py`, `visualize.py`, `infer.py`, `render_predictions.py` |
-| `segment/` | run the model on any images | `segment_images.py` (lines, polygons and crops for a folder or list of images, with `lines.json`), `preprocess.py` (image loading, view detection and roles), `views.py` (tablet views on dark or light backgrounds); `--orient auto` turns sideways sides, `--hints` enlarges densely written sides from expected line counts; see `segment/README.md` |
+| `segment/` | run the model on any images | `segment_images.py` (lines, polygons and crops for a folder or list of images, with `lines.json`), `preprocess.py` (image loading, view detection and roles), `views.py` (tablet views on dark or light backgrounds); `--orient auto` turns sideways sides, `--hints` enlarges densely written sides from expected line counts, `--columns hinted` reads sides written in independent columns one column at a time (`columns.py`); see `segment/README.md` |
 | `app/` | Line Splitter web app | `server.py`, `pipeline.py`, `static/index.html`: upload a photograph, split it into line crops, compare with the original |
 | `data/ingest/` | get data in | `extract_atf.py`, `match_museum.py` (CDLI dump -> transliterations, museum-number join), `download_ebl.py` (eBL photos + annotations + ATF; `--scripts` picks scripts, `--annotations-dump` reads boxes from the eBL annotation export), `inventory.py`, `face_qc.py` (Old Assyrian fat-cross set), `download_cdli_urIII.py` (CDLI photos, line art and records for a list of P-numbers; `--id-col`, `--until` for lists other than the FactGrid Ur III one), `clean_tiles.py` (blacks out the gravel or cloth inside rectangular photo tiles; did not improve line counts on the CDLI priority list, so unused there) |
-| `data/truth/` | ground truth | `ebl_ground_truth.py` (lines from eBL sign boxes), `oa_sample.py`, `labels_from_db.py`, `labeler/` (source of the Old Assyrian Line Marker page) |
+| `data/truth/` | ground truth | `ebl_ground_truth.py` (lines from eBL sign boxes), `cdli_pseudo_labels.py` (CDLI training faces from transliteration-confirmed lines), `oa_sample.py`, `labels_from_db.py`, `labeler/` (source of the Old Assyrian Line Marker page) |
 | `data/faces/` | Phase 2 | `prepare_faces.py` (cut sides from composite photos; Old Assyrian face list and edge rotation) |
 | `crops/` | line crops | `make_crops.py` (gap-bounded single-line crops) |
-| `eval/` | evaluation | `evaluate_lines.py`, `evaluate_crops.py`, `crop_width.py`, `evaluate_oa.py`, `phase5_eval.py`, `evaluate_heidelberg.py` (line model vs hand-drawn Neo-Assyrian lines, Dencker et al. 2020), `extend_split.py` (adds new faces to split.csv without moving existing ones; do not rerun `phase5_eval` for that, it reshuffles the split), `render_lines.py` |
+| `eval/` | evaluation | `evaluate_lines.py`, `evaluate_crops.py`, `crop_width.py`, `evaluate_oa.py`, `phase5_eval.py`, `evaluate_heidelberg.py` (line model vs hand-drawn Neo-Assyrian lines, Dencker et al. 2020), `extend_split.py` (adds new faces to split.csv without moving existing ones; do not rerun `phase5_eval` for that, it reshuffles the split), `render_lines.py`, `evaluate_pairing_ebl.py` (pairing with the transliteration on eBL test faces), `cdli_pairing_summary.py` (held-out CDLI tablets against their ATF), `evaluate_model.sh` (all three for one model), `evaluate_columns_ebl.py` (line finding on eBL faces written in columns) |
 | `report/` | reporting | `aggregate_metrics.py` (every metric table of both sets -> `docs/line_segmentation/v1/metrics_comparison.md`, per-set `metrics/`), `compile_sample.py` (tracked `output/line_segmentation/samples/`: metrics tables + 20 tablets per set with all outputs), `pair_cdli_atf.py` + `align_lines.py` (line dataset from CDLI photographs and transliterations given in a CSV; see below) |
 | `baselines/` | comparisons | `dencker_linenet.py` (Dencker et al. 2020 line network, re-implemented and retrained), `kraken_seg.py` (Kraken's segmenter: PageXML export, prediction in its own venv, fragment join); see docs/line_segmentation/related_work.md |
 | `heuristic_v1/` | first iteration (phase 3) | `profile_lines.py`, `find_lines.py` (profile methods), `detect_signs.py` (eBL detector, mmdet env), `lines_from_boxes.py` (boxes -> lines); `profile_lines_oa.py`, `comb_fit_oa.py` (the first Old Assyrian profile experiments) |
@@ -396,20 +396,97 @@ For tablets whose text is not online (e.g. `data/priority_located_no_online_text
 2. `report/pair_cdli_atf.py --list <list.csv> --until <P> --hints-out tablet_data/<name>/hints.csv` writes the expected
    line count per photograph and side (`obverse+reverse` for ATF numbered straight through without surfaces).
 3. `segment/segment_images.py --images tablet_data/<name>/photo --hints tablet_data/<name>/hints.csv --views auto
-   --orient auto --crops --overlays 1000 --out tablet_data/<name>/segment_run6_hints`. Sides whose expected line pitch is
+   --orient auto --columns known --crops --overlays 1000 --out tablet_data/<name>/segment_run6_hints`. Sides whose expected line pitch is
    under 50 px at the model's 1024 input are enlarged to a pitch of 60 (on the 23 densest eBL test faces: 305 lines
    paired right and 6 wrong, against 253 and 34 without).
 4. `report/pair_cdli_atf.py --list <list.csv> --until <P> --seg <step 3>/lines.json --manifest tablet_data/<name>/manifest.csv
    --out tablet_data/<name>/line_dataset_hints` pairs predicted lines with ATF lines (`align_lines.align`): fragments of
-   one written line are merged, equal counts paired in order, and sides with one line more or up to two fewer aligned on
+   one written line are merged, equal counts paired in order, and sides with one line more or one fewer aligned on
    line spacing and line length against the ATF's sign counts, pairing only lines with a clear margin. Each side gets a
    status and QA flags (`crossing`, `pieces`).
 
-On 591 eBL test faces (single column, every line annotated) this pairs 56.9% of transliteration lines correctly at 93.7%
-precision, against 45.4% at 94.8% for equal counts alone; unflagged sides 94.6%, flagged 85.8%. On the first 718 tablets
-of the priority list (to P588174; 697 photographed, 10,933 ATF lines): 1,783 lines paired, 1,447 on unflagged sides.
+On 591 eBL test faces (single column, every line annotated) this pairs 56.6% of transliteration lines correctly at 94.0%
+precision, against 45.4% at 94.8% for equal counts alone; unflagged sides 94.8%, flagged 79.4%. On the first 718 tablets
+of the priority list (to P588174; 697 photographed, 10,933 ATF lines): 1,813 lines paired, 1,154 on unflagged sides (segmentation with `--columns known`: the 5 tablets whose
+transliteration marks two columns are read one column at a time; 1,720 / 1,165 without).
+
+Transliteration lines are not always the tablet's lines: a draft from a printed edition can number entries that share
+one physical line (CUSAS 9, 4 = P251012 numbers 36 short entries; the photograph shows about 11 lines on the obverse
+and 9 on the reverse). The check: within a side, longer lines should carry more signs. On eBL test faces (model lines
+paired in order) the median rank correlation of line length and sign count is +0.50 (tied values ranked by their average); on the CDLI pairs it is +0.15
+(CUSAS 9 running text) to +0.30 (other drafts). Sides below 0 get the QA flag `length` (279 paired lines); on eBL
+such sides' pairs were 75-84% right against 97% at or above 0.
+
+Which view is the obverse comes from the photograph's layout (the upper of the two large views, as in CDLI fat
+crosses), not from the tablet. Checked against the transliterations that label both sides (181 tablets): the line
+counts fit the assigned roles clearly better on 73, swapped on 5 (none of them paired: the counts disagreed), and give
+no answer on 103. Where counts cannot tell, line lengths can: the QA flag `role` marks both sides when the lengths fit
+clearly better swapped (23 tablets; it fires on 6% of eBL test tablets, whose roles are certain).
 Most of the rest are on sides whose predicted count is off by 3 or more (dense, worn or joined tablets); that needs a
 better line model, not better pairing.
+
+## Fine-tuning on CDLI faces (Nov 2026)
+
+Labels: `data/truth/cdli_pseudo_labels.py` turns the line dataset above into training faces. Only complete sides are
+used (paired in order: every ATF line has a predicted line and every predicted line an ATF line), with no QA flag, at
+least 2 lines, every line scoring >= 0.6 (>= 0.7 for running ATF), and not turned by `--orient auto`; faces rejected on
+review are listed in `data/truth/cdli_pseudo_label_exclude.csv`. The priority tablets are split once by tablet into
+train and test (20%, `split.csv`, kept on reruns); only train tablets give labels, and the test tablets are kept for
+evaluation. First run (ft1, before the `length` flag): 45 faces (399 lines, 38 tablets) from 558 train tablets; 139 test tablets. Now 41 faces (373 lines, 34 tablets). The labels are the
+model's own lines, so they add CDLI photo styles and a few dense sides more than new kinds of line.
+
+    python -m line_segmentation.data.truth.cdli_pseudo_labels --pairs tablet_data/cdli_priority_located/line_dataset_hints \
+        --seg tablet_data/cdli_priority_located/segment_run6_hints/lines.json \
+        --photo-root tablet_data/cdli_priority_located --out tablet_data/cdli_priority_located/pseudo_labels
+    # fine-tune run 6 on exactly its faces plus the CDLI faces (locally, or savio/finetune.sbatch)
+    B=weights/linemodel/run6_heights_s1
+    python -m line_segmentation.linemodel.train --epochs 15 --lr 1e-4 --seed 1 --heidelberg --heights \
+        --faces-list $B/training_faces.csv --resume $B/model.pt \
+        --cdli-faces tablet_data/cdli_priority_located/pseudo_labels/faces.csv --cdli-repeat 3 --out weights/linemodel/ft1_cdli
+    # control: the same without --cdli-faces (separates the labels' effect from 15 more epochs)
+    bash line_segmentation/eval/evaluate_model.sh weights/linemodel/ft1_cdli/model.pt ft1_cdli
+
+First result (one seed each; `output/line_segmentation/model_eval/`): eBL line detection unchanged (recall 0.92,
+precision 0.87 for run 6, the fine-tune and the control). On the held-out CDLI tablets the fine-tune pairs 415 lines
+against run 6's 247 (exact count 13.6% against 8.9%; too few lines 25% against 39%), while the control (no CDLI faces)
+pairs 280 and misses counts more (within one line 24% against 34%). But on eBL its pairing precision is 89.6% against
+94.0%, mostly on equal-count sides (92.4% against 94.8%), which no aligner margin recovers: at --min-margin 2.0 it is
+92.8% at 45% recall and still pairs 286 CDLI lines. Run 6 stays the default.
+
+`evaluate_model.sh` scores a model three ways: eBL test line detection (`evaluate_lines.py`), eBL pairing with the
+truth transliteration (`eval/evaluate_pairing_ebl.py`), and line counts and pairs on the held-out CDLI tablets
+(`eval/cdli_pairing_summary.py`). Run 6 on the held-out tablets (169 units: sides with their own ATF count, or
+running-text tablets): exact count 8.9%, within one line 34.3%, mean miss 4.47 lines, 247 lines paired.
+
+### Marking hard sides by hand (temporary tool)
+
+The automatic labels only cover sides the model already reads; the sides it gets badly wrong (dense, worn, joined)
+need hand marks. `data/truth/line_editor/` is a local page for that (nothing is uploaded; CDLI photographs may not be
+republished):
+
+    python -m line_segmentation.data.truth.line_editor.prepare --n 60     # train-tablet sides whose pairing failed
+    python -m line_segmentation.data.truth.line_editor.server             # open http://localhost:8765
+    python -m line_segmentation.data.truth.line_editor.to_training        # sides marked done -> hand_labels/faces.csv
+    python -m line_segmentation.linemodel.train ... --cdli-faces <pseudo_labels>/faces.csv <hand_labels>/faces.csv
+
+`prepare` alternates dense sides and badly miscounted ones and pre-fills each with the model's lines (turned upright
+like the labels); the page shows the side's transliteration and line count, saves every change to
+`hand_labels/marks/<side>.json`, and marks sides done or skipped. Test tablets are never offered.
+
+Column dividers are marked in the same page (`V`: drag a divider between columns; `C`: the side has no columns). A
+separate list for that:
+
+    python -m line_segmentation.data.truth.line_editor.prepare --review columns --n 120
+    python -m line_segmentation.data.truth.line_editor.server --data tablet_data/cdli_priority_located/hand_labels_columns
+    python -m line_segmentation.data.truth.line_editor.to_training --data tablet_data/cdli_priority_located/hand_labels_columns
+    python -m line_segmentation.segment.segment_images ... --dividers tablet_data/cdli_priority_located/hand_labels_columns/dividers.csv
+
+The list mixes sides with evidence of columns (`@column` in the transliteration, a divider found by `columns.py`, the
+`pieces` flag, many more transliteration lines than found) with a fifth of ordinary sides, from train and test tablets
+(only train tablets' corrected lines become training faces). `dividers.csv` holds every decided side, with or without
+dividers; `--dividers` splits marked sides at the marks (each column read with the rest of the side blacked out, so
+slanted dividers need no straightening) and never splits sides marked as having none. The marks are also the labels a
+divider model would be trained on.
 
 ## Line Splitter app (`app/`)
 

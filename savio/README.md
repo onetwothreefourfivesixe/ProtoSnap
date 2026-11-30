@@ -12,6 +12,7 @@ https://docs-research-it.berkeley.edu/services/high-performance-computing/user-g
 | `requirements-linemodel.txt` | the subset of `requirements.txt` the line model needs (headless OpenCV) |
 | `check_data.py` | run on Savio before submitting: every file training and scoring need is there |
 | `dryrun.sbatch` | 15-minute GPU smoke test (`train.py --dry-run --heights`) |
+| `finetune.sbatch` | fine-tune run 6 on its faces plus the CDLI label faces (`RUN=` / `EPOCHS=` / `LR=` / `REPEAT=`); see line_segmentation/README.md, "Fine-tuning on CDLI faces" |
 | `train.sbatch` | run 4: the `run3_full` recipe with the height channels; `RUN=` / `SEED=` / `EPOCHS=` env overrides |
 | `infer.sbatch` | test-split inference, line scores, and crops with predicted heights against the best fixed height |
 

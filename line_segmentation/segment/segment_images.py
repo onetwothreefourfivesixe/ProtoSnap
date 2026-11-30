@@ -44,6 +44,7 @@ import torch
 
 from line_segmentation.linemodel.infer import load_model, predict_face, read_lines, tablet_mask_for
 from line_segmentation.paths import DATA_ROOT, LINE_WEIGHTS
+from line_segmentation.segment.columns import divider
 from line_segmentation.segment.preprocess import BACKGROUNDS, find_views, load_image
 
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp')
@@ -134,20 +135,24 @@ def training_tablets(weights, faces_csv):
 
 
 def read_hints(path):
-    """{(image id, role): expected lines} from a CSV with columns image, role, lines. role is a view role (obverse,
-    reverse, ...), 'whole' (or empty) for --views whole, or 'obverse+reverse' for a line count that runs over both."""
-    hints = {}
+    """({(image id, role): expected lines}, {(image id, role): columns}) from a CSV with columns image, role, lines and
+    optionally columns. role is a view role (obverse, reverse, ...), 'whole' (or empty) for --views whole, or
+    'obverse+reverse' for a line count that runs over both."""
+    hints, cols = {}, {}
     for r in csv.DictReader(open(path, encoding='utf-8')):
         if (r.get('lines') or '').strip():
-            hints[(r['image'], (r.get('role') or 'whole').strip())] = int(float(r['lines']))
-    return hints
+            k = (r['image'], (r.get('role') or 'whole').strip())
+            hints[k] = int(float(r['lines']))
+            cols[k] = int(float(r.get('columns') or 1))
+    return hints, cols
 
 
-def hinted_long_sides(views, hints, sid, lo, hi, target, max_long):
+def hinted_long_sides(views, hints, sid, lo, hi, target, max_long, hint_cols=None):
     """{view index: (long side, hint lines, implied pitch at 1024)} for views whose hinted line pitch at the model's usual
     input size (1024 on the long side) is outside [lo, hi]; such a view is run at the size that puts the pitch at target.
     views: dicts with role, skipped and work (the face as it will be segmented, turned if a turn was kept)."""
     out = {}
+    hint_cols = hint_cols or {}
     def size(v):
         h, w = v['work'].shape[:2]
         return h, max(h, w)
@@ -157,18 +162,101 @@ def hinted_long_sides(views, hints, sid, lo, hi, target, max_long):
         n = hints.get((sid, v['role']))
         if n:
             h, L = size(v)
-            pitch_src = h / n
+            pitch_src = h * hint_cols.get((sid, v['role']), 1) / n        # rows per column set the pitch
         else:
             n = hints.get((sid, 'obverse+reverse'))
             pair = [u for u in views if u['role'] in ('obverse', 'reverse') and not u['skipped']]
             if not n or v['role'] not in ('obverse', 'reverse') or not pair:
                 continue
-            pitch_src = sum(size(u)[0] for u in pair) / n            # one pitch over both sides, in source pixels
+            pitch_src = sum(size(u)[0] for u in pair) * hint_cols.get((sid, 'obverse+reverse'), 1) / n   # one pitch over both sides
             h, L = size(v)
         p = pitch_src * 1024 / L
         if not lo <= p <= hi:
             out[i] = (int(np.clip(1024 * target / p, 384, max_long)), n, round(p, 1))
     return out
+
+
+def expected_lines(views, i, hints, sid):
+    """Expected number of lines on views[i] from the hints: its own role's count, or its share (by height) of an
+    obverse+reverse count. None when there is no hint for it."""
+    v = views[i]
+    n = hints.get((sid, v['role']))
+    if n:
+        return n
+    n = hints.get((sid, 'obverse+reverse'))
+    pair = [u for u in views if u['role'] in ('obverse', 'reverse') and not u['skipped']]
+    if not n or v['role'] not in ('obverse', 'reverse') or not pair:
+        return None
+    return n * v['work'].shape[0] / sum(u['work'].shape[0] for u in pair)
+
+
+def try_columns(model, dev, readout, v, n_exp, mode, ratio, min_score, known_cols=1, known_score=0.5):
+    """Split a side at its most likely column divider and read each column on its own. Returns (columns, info):
+    columns is a list of segment lists in the side's (turned) pixels, left to right, or None when the side stays whole.
+    With mode 'hinted' a split is tried only when the hint expects at least `ratio` times the lines found, and kept
+    only when the columns' total is closer to the hint."""
+    n0 = len(v['segs'])
+    if mode == 'known' and known_cols != 2:
+        return None, None
+    if known_cols == 2:                     # the transliteration says two columns: always look, with a lower bar
+        min_score = min(min_score, known_score)
+    elif n0 < 2 or known_cols > 2 or (mode == 'hinted' and (not n_exp or n_exp < ratio * n0)):
+        return None, None
+    work = v['work']
+    maps, sc = predict_face(model, work, dev)
+    d = divider(work, maps, sc)
+    if d is None:
+        return None, None
+    x, score, z, phase = d
+    info = dict(x=round(x, 1), score=round(score, 2), ruling_z=round(z, 2), phase=round(phase, 2), kept=False)
+    if score < min_score:
+        info['why'] = 'score'
+        return None, info
+    pad = max(2, int(0.01 * work.shape[1])); xl, xr = int(x) + pad, max(0, int(x) - pad)
+    left = segment_face(model, work[:, :xl], dev, readout)
+    right = [dict(sg, ax0=sg['ax0'] + xr, ax1=sg['ax1'] + xr) for sg in segment_face(model, work[:, xr:], dev, readout)]
+    info.update(n_whole=n0, n_columns=[len(left), len(right)])
+    if len(left) < 2 or len(right) < 2:
+        info['why'] = 'a column with fewer than 2 lines'
+        return None, info
+    if mode == 'hinted' and known_cols != 2 and abs(len(left) + len(right) - n_exp) >= abs(n0 - n_exp):
+        info['why'] = 'not closer to the hint'
+        return None, info
+    info['kept'] = True
+    return [left, right], info
+
+
+def read_dividers(path):
+    """{side_id: (state, [[x0, y0, x1, y1], ...], (w, h))} from line_editor/to_training.py's dividers.csv."""
+    out = {}
+    for r in csv.DictReader(open(path, encoding='utf-8')):
+        out[r['side_id']] = (r['columns'], json.loads(r['dividers'] or '[]'), (int(float(r['w'])), int(float(r['h']))))
+    return out
+
+
+def split_marked(model, dev, readout, work, dividers):
+    """Read each column between hand-marked dividers on its own: the side is copied with everything outside the column
+    blacked out, so coordinates stay those of the side and slanted dividers need no straightening. Returns one segment
+    list per column, left to right."""
+    H, W = work.shape[:2]
+    def x_at(d, y):                                     # a divider extended over the whole height
+        x0, y0, x1, y1 = d
+        return x0 + (x1 - x0) * (y - y0) / ((y1 - y0) or 1)
+    ds = sorted(dividers, key=lambda d: (d[0] + d[2]) / 2)
+    bounds = [None] + ds + [None]
+    cols = []
+    for left, right in zip(bounds, bounds[1:]):
+        poly = np.array([[x_at(left, 0) if left else 0, 0], [x_at(right, 0) if right else W, 0],
+                         [x_at(right, H) if right else W, H], [x_at(left, H) if left else 0, H]], np.int32)
+        mask = np.zeros((H, W), np.uint8); cv2.fillPoly(mask, [poly], 1)
+        segs = segment_face(model, np.where(mask[..., None] == 1, work, 0).astype(work.dtype), dev, readout)
+        keep = []
+        for sg in segs:
+            xm, ym = (sg['ax0'] + sg['ax1']) / 2, (sg['ay0'] + sg['ay1']) / 2
+            if mask[int(min(H - 1, max(0, ym))), int(min(W - 1, max(0, xm)))]:
+                keep.append(sg)
+        cols.append(keep)
+    return cols
 
 
 def inputs(a):
@@ -204,6 +292,17 @@ def main():
     ap.add_argument('--hint-target', type=float, default=60.0,
                     help='expected line pitch to rescale to; 60 was best of 50-130 on the 23 densest eBL test faces')
     ap.add_argument('--hint-max-long', type=int, default=4096, help='largest long side a rescaled side is run at')
+    ap.add_argument('--columns', choices=['none', 'known', 'hinted', 'auto'], default='none',
+                    help="split sides written in independent columns and read each column on its own (segment/columns.py). "
+                         "'known': only sides whose hint says two columns (hints.csv columns = 2), divider score >= "
+                         "--col-score-known; 'hinted': also where --hints expects at least --col-ratio times the lines found, kept only if the "
+                         "count gets closer to the hint; 'auto': wherever the divider score reaches --col-score")
+    ap.add_argument('--dividers', help="line_editor dividers.csv: sides whose columns were marked by hand are split at the "
+                    "marked dividers (or never, when marked as having no columns), before and whatever --columns does")
+    ap.add_argument('--col-ratio', type=float, default=1.4)
+    ap.add_argument('--col-score-hinted', type=float, default=1.5)
+    ap.add_argument('--col-score', type=float, default=3.0)
+    ap.add_argument('--col-score-known', type=float, default=0.5, help='divider score needed where the hint says the side has two columns')
     ap.add_argument('--crops', action='store_true', help='also write one image per line, cut along the line');ap.add_argument('--overlays', type=int, default=0, help='draw the lines on the first N images')
     ap.add_argument('--training-faces', default=os.path.join(DATA_ROOT, 'line_model_training_faces.csv'), help='linemodel/list_training_faces.py output, for trained_on')
     ap.add_argument('--name', default='ProtoSnap line model (U-Net, ResNet-34 encoder)')
@@ -212,7 +311,8 @@ def main():
     readout, cfg = readout_settings(a.weights, {k: getattr(a, k) for k in READOUT_KEYS})
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'; model = load_model(a.weights, dev)
     items = inputs(a); sides, summary = [], []
-    hints = read_hints(a.hints) if a.hints else {}
+    hints, hint_cols = read_hints(a.hints) if a.hints else ({}, {})
+    dividers = read_dividers(a.dividers) if a.dividers else {}
     if a.crops: os.makedirs(os.path.join(a.out, 'crops'), exist_ok=True)
     if a.overlays: os.makedirs(os.path.join(a.out, 'overlays'), exist_ok=True)
     if a.views == 'auto': os.makedirs(os.path.join(a.out, 'views'), exist_ok=True)
@@ -236,7 +336,7 @@ def main():
             vs.append(dict(v=v, face=face, role=role, skipped=skipped, rot=rot, gap=gap, segs=segs,
                            work=face if rot == 0 else cv2.rotate(face, ROTATIONS[rot])))
         # pass 2 (--hints): views whose expected line pitch is out of range are segmented again at a better size
-        rescale = hinted_long_sides(vs, hints, sid, a.hint_range[0], a.hint_range[1], a.hint_target, a.hint_max_long) if hints else {}
+        rescale = hinted_long_sides(vs, hints, sid, a.hint_range[0], a.hint_range[1], a.hint_target, a.hint_max_long, hint_cols) if hints else {}
         for i, (ls, n_hint, p_hint) in rescale.items():
             while True:
                 try:
@@ -246,6 +346,34 @@ def main():
                     if ls <= 1536: break
                     ls = int(ls * 0.75)
             vs[i]['hint'] = dict(lines=n_hint, pitch_at_1024=p_hint)
+        # pass 3 (--dividers, --columns): sides written in columns with independent rows are read one column at a time
+        if a.columns != 'none' or dividers:
+            for i, vv in enumerate(vs):
+                if vv['skipped']:
+                    continue
+                vid_i = sid if vv['v']['id'] == 'whole' else f"{sid}__{vv['v']['id']}"
+                if vid_i in dividers:                   # marked by hand: split there, or never
+                    state, ds, (mw, mh) = dividers[vid_i]
+                    if (mw, mh) != (vv['work'].shape[1], vv['work'].shape[0]):
+                        print(f'{vid_i}: divider marks were drawn on a {mw}x{mh} view, this one is '
+                              f'{vv["work"].shape[1]}x{vv["work"].shape[0]}; marks not used', flush=True)
+                    elif state == 'none':
+                        vv['col_info'] = dict(source='hand', kept=False, why='marked as having no columns')
+                        continue
+                    elif ds:
+                        vv['cols'] = split_marked(model, dev, readout, vv['work'], ds)
+                        vv['col_info'] = dict(source='hand', kept=True, dividers=ds, n_columns=[len(c) for c in vv['cols']])
+                        continue
+                if a.columns == 'none':
+                    continue
+                n_exp = expected_lines(vs, i, hints, sid) if hints else None
+                kc = hint_cols.get((sid, vv['role']), 1)
+                cols, info = try_columns(model, dev, readout, vv, n_exp, a.columns, a.col_ratio,
+                                         a.col_score if a.columns == 'auto' else a.col_score_hinted, kc, a.col_score_known)
+                if info:
+                    vv['col_info'] = info
+                if cols:
+                    vv['cols'] = cols
         for s in vs:
             v, face, role, skipped, rot, gap, segs, work = (s[k] for k in ('v', 'face', 'role', 'skipped', 'rot', 'gap', 'segs', 'work'))
             x0, y0, x1, y1 = v['box']; whole = v['id'] == 'whole'; vid = sid if whole else f"{sid}__{v['id']}"
@@ -254,7 +382,15 @@ def main():
             else:
                 ox, oy, IW, IH = x0, y0, W, H
             FW, FH = face.shape[1], face.shape[0]
-            regs = line_regions(segs, work.shape[1], work.shape[0], a.extend, a.shift, a.end_margin, a.max_line_dev); lines = []
+            if s.get('cols'):                                          # one column after another; the reverse reads right to left
+                order = range(len(s['cols']))[::-1] if role == 'reverse' else range(len(s['cols']))
+                regs = []
+                for k, ci in enumerate(order, 1):
+                    for r in line_regions(s['cols'][ci], work.shape[1], work.shape[0], a.extend, a.shift, a.end_margin, a.max_line_dev):
+                        r['column'] = k; regs.append(r)
+            else:
+                regs = line_regions(segs, work.shape[1], work.shape[0], a.extend, a.shift, a.end_margin, a.max_line_dev)
+            lines = []
             for i, r in enumerate(regs, 1):
                 sg = r['seg']; poly = unrotate(r['poly'], rot, FW, FH) + [ox, oy]
                 b0, b1 = unrotate([[sg['ax0'], sg['ay0']], [sg['ax1'], sg['ay1']]], rot, FW, FH) + [ox, oy]
@@ -263,6 +399,8 @@ def main():
                 ln = dict(order=i, polygon=[[round(float(px), 1), round(float(py), 1)] for px, py in poly], bbox=[round(float(c), 1) for c in bb],
                           score=round(float(sg['score']), 4), baseline=[[round(float(b0[0]), 1), round(float(b0[1]), 1)], [round(float(b1[0]), 1), round(float(b1[1]), 1)]],
                           angle_deg=round(ang, 2))
+                if 'column' in r:
+                    ln['column'] = r['column']
                 if a.crops:
                     M, cx0, cy0, cx1, cy1 = r['frame']; lf = cv2.warpAffine(work, M, (work.shape[1], work.shape[0]), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
                     c = lf[int(max(0, cy0)):int(min(work.shape[0], cy1)), int(max(0, cx0)):int(min(work.shape[1], cx1))]
@@ -271,6 +409,7 @@ def main():
             entry = dict(side_id=vid, width=IW, height=IH, lines=lines)
             if a.orient == 'auto' and not skipped: entry.update(rotation_deg=rot, orient_gap=round(gap, 3))
             if 'hint' in s: entry.update(long_side=s.get('long_side', 1024), hint=s['hint'])
+            if 'col_info' in s: entry['columns'] = dict(s['col_info'], n=len(s['cols']) if s.get('cols') else 1)
             if not whole:
                 entry.update(image=vfile, role=role, source_image=sid, source_file=path, view_box=[x0, y0, x1, y1])
                 if skipped: entry['skipped'] = 'not a tablet view (scale bar, label)' if role == 'other' else 'edge (see --edges)'
@@ -294,7 +433,7 @@ def main():
                                  tuning=('Training used the faces in trained_on (train and val roles; val picked the checkpoint). The read-out thresholds were '
                                          'set by hand, and the region rule (--extend, --shift) was calibrated on eBL faces of the line model\'s tune and test '
                                          'splits (docs/line_segmentation/line_model.md, Appendix A.8 and A.9). No other data was used.')),
-                  settings=dict(views=a.views, edges=a.edges if a.views == 'auto' else None, background=a.background, clahe=a.clahe, exif=a.exif, long_side=1024, hints=dict(file=a.hints, range=list(a.hint_range), target=a.hint_target, max_long=a.hint_max_long) if a.hints else None, readout=readout, extend=a.extend, shift=a.shift,
+                  settings=dict(views=a.views, edges=a.edges if a.views == 'auto' else None, background=a.background, clahe=a.clahe, exif=a.exif, long_side=1024, columns=dict(mode=a.columns, ratio=a.col_ratio, score_hinted=a.col_score_hinted, score=a.col_score) if a.columns != 'none' else None, hints=dict(file=a.hints, range=list(a.hint_range), target=a.hint_target, max_long=a.hint_max_long) if a.hints else None, readout=readout, extend=a.extend, shift=a.shift,
                                 end_margin=a.end_margin, max_line_dev=a.max_line_dev, orient=a.orient, orient_margin=a.orient_margin if a.orient == 'auto' else None),
                   created=datetime.datetime.now().isoformat(timespec='seconds'), sides=sides)
     json.dump(result, open(os.path.join(a.out, 'lines.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1)

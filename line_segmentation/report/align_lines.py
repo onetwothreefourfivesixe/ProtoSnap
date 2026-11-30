@@ -85,14 +85,14 @@ def merge_fragments(lines, max_dv=0.5, min_overlap=0.3):
 
 
 def align(sides, m, w_gap=2.0, skip_cost=1.2, drop_cost=1.0, side_skip_cost=0.3, max_step=4, max_drops=3,
-          min_margin=0.8, diffs=(-2, -1, 0, 1), atf_signs=None, w_len=1.5):
+          min_margin=0.8, diffs=(-1, 0, 1), atf_signs=None, w_len=1.5):
     """sides: list of predicted-line lists (one per side, in reading order). m: transliteration lines.
 
     Only sides whose merged line count minus m is in `diffs` are aligned. With a difference of 0 the merged lines are
     paired in order (margin reported as inf). Without atf_signs, only a difference of 0 or +1 is reliable: on 591 eBL
     test faces, one missing line was ~60% right. With atf_signs (the default diffs assume them) and the defaults, the
-    same faces gave 93.7% precision and 56.9% recall over all transliteration lines (equal counts alone: 94.8%, 45.4%):
-    one missing line 136/142 right, one extra 361/395, two missing 8/8; two extra was 30/58 and is left out.
+    same faces gave 94.0% precision and 56.6% recall over all transliteration lines (equal counts alone: 94.8%, 45.4%):
+    one missing line 136/142 right, one extra 361/395; two missing (15/25) and two extra (5/17) are left out.
 
     atf_signs (optional): the number of signs in each transliteration line. Each kept line then also costs
     w_len * |log(line length / median length on its side) - log(signs / median signs)| (capped at 1.5): long
@@ -241,4 +241,31 @@ def qa_flags(lines, piece_dv=1.0, min_overlap=0.3):
             if flags and flags[-1] == 'pieces':
                 break
     return flags
+
+
+def length_agreement(pairs, min_lines=5):
+    """Rank correlation between predicted line length and ATF sign count over a side's paired lines, or None with fewer
+    than min_lines ATF lines or no spread in sign counts. pairs: [(predicted line, ATF index, signs)]; fragments that
+    share an ATF line are summed. The ATF index must be a stable key (e.g. the line's row in the ATF). Real line divisions give a clearly positive value (median +0.47 on eBL test faces
+    with model lines paired in order: +0.50); below 0, pairs were right 75-84% of the time against 97% at or above 0
+    (run 6), so a negative value means a wrong pairing or an ATF whose lines are not the tablet's lines."""
+    import numpy as np
+    by = {}
+    for ln, j, sg in pairs:
+        (x0, y0), (x1, y1) = ln['baseline']
+        L, _ = by.get(j, (0.0, sg))
+        by[j] = (L + math.hypot(x1 - x0, y1 - y0), sg)
+    if len(by) < min_lines:
+        return None
+    lens, signs = zip(*(by[j] for j in sorted(by)))
+    if len(set(signs)) < 2 or len(set(lens)) < 2:
+        return None
+
+    def ranks(v):                                      # tied values share their average rank (Spearman), so ties are
+        v = np.asarray(v, float); order = np.argsort(v, kind='stable'); r = np.empty(len(v))   # never broken arbitrarily
+        r[order] = np.arange(len(v))
+        for x in np.unique(v):
+            r[v == x] = r[v == x].mean()
+        return r
+    return float(np.corrcoef(ranks(lens), ranks(signs))[0, 1])
 

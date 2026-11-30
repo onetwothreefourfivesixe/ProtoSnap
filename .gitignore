@@ -17,6 +17,7 @@ external/
 protosnap_inputs/
 tablet_data/app_sessions/
 output/line_segmentation/*
+output/*
 !output/line_segmentation/samples/
 
 # raw downloads under data/ (signs_snippets_metadata.json is small and stays tracked)

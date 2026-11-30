@@ -77,6 +77,26 @@ without the extension.
    densest eBL test faces this paired 305 lines correctly and 6 wrongly with a transliteration, against 253 and 34
    without; shrinking sparse sides did not help and is off by default. `lines.json` records `long_side` and `hint` for
    each rescaled side. `report/pair_cdli_atf.py --hints-out` writes hints from transliterations.
+   **Columns.** Some sides are written in columns whose rows are independent; the model joins such rows across the
+   divider, so one predicted line covers an entry of each column. With `--columns hinted` (needs `--hints`), a side whose
+   hint expects at least `--col-ratio` (1.4) times the lines found is searched for a divider (`columns.py`: a ruled
+   vertical line in the image and rows out of step across it, scored together), split there when the score reaches
+   `--col-score-hinted` (1.5), and each column is read on its own; the split is kept only when the columns' total is
+   closer to the hint. Lines then run column by column (the reverse right to left) and carry `column`; the side records
+   the divider and score under `columns`. `--columns auto` splits without hints when the score reaches `--col-score`
+   (3.0; on 80 single-column eBL test faces no false split, but it finds only a quarter of the two-column sides). On 19
+   two-column eBL faces with hints, columns raised the share of truth lines found in their own column from 64% to 77%
+   (precision 93% to 91%) and halved the count error (10.6 to 5.7 lines); on the 591 single-column test faces no side was
+   split. **Do not use it on the CDLI priority list yet**: there it split 34 of 269 sides tried, and of 8 checked by eye
+   at most one was really written in columns. Cracks, tile edges and rulers on CDLI photographs score as dividers, and
+   the transliteration counts used as hints are often inflated (running counts with edge lines, short entries sharing a
+   line), so halving every line looks like an improvement. The divider needs a better cue (a small model trained on
+   marked dividers) before it is trusted on such photographs.
+   `--columns known` is the safe mode for CDLI: it splits only sides whose hint says two columns (the `columns` column of
+   the hints file, written from the transliteration's `@column` by `pair_cdli_atf.py --hints-out`), at a lower divider
+   score (`--col-score-known`, 0.5), since the columns are known to be there; the scale hint then counts rows per column.
+   On the priority list's `@column` tablets it placed the divider correctly on P250457 (on the ruling), P251860 and
+   P428955, and the column-by-column pairing went from 0 to 93 lines on them.
 4. **Line regions.** Each predicted line becomes a four-cornered region. Its top and bottom are the middle of the gaps to
    the neighbouring lines, extended by `--extend` line spacings (0.2) and moved down by `--shift` spacings (0.06), the crop
    rule calibrated on eBL faces. The region runs `--end-margin` spacings (0.5) past the line's ends and follows the line's

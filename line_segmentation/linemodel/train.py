@@ -16,7 +16,7 @@ score, dashboard.png; see visualize.py).
 import argparse, csv, json, os, time
 import matplotlib as pb
 import numpy as np, torch
-from line_segmentation.linemodel.dataset import build_index, LineWindows
+from line_segmentation.linemodel.dataset import build_index, cdli_items, LineWindows
 from line_segmentation.linemodel.model import LineUNet, line_loss
 from line_segmentation.linemodel.infer import predict_face, read_lines, score_against_truth
 from line_segmentation.linemodel.visualize import plot_history
@@ -33,8 +33,10 @@ def validate(model, items, dev, long_side, max_faces=None, kernel_thr=0.5, band_
 def write_faces(path, tr, va):
     with open(path, 'w', newline='', encoding='utf-8') as fh:
         w = csv.writer(fh); w.writerow(['face', 'tablet', 'source', 'role'])
+        seen = set()                                       # --cdli-repeat lists a face several times; write it once
         for role, items in (('train', tr), ('val', va)):
-            for it in items: w.writerow([it['face'], it['tablet'], it['source'], role])
+            for it in items:
+                if it['face'] not in seen: seen.add(it['face']); w.writerow([it['face'], it['tablet'], it['source'], role])
 
 
 def main():
@@ -55,6 +57,9 @@ def main():
     g.add_argument('--band-frac', type=float, default=0.7, help='maximum band width as a fraction of the block pitch')
     g.add_argument('--ignore-gap', type=float, default=1.5, help='gaps wider than this many pitches are excluded from the loss')
     ap.add_argument('--faces-list', default=None, help="train/val faces from an earlier run's training_faces.csv (columns face, role) instead of the seeded split; reproduces that run's data exactly")
+    ap.add_argument('--cdli-faces', nargs='+', default=None, help='faces.csv of data/truth/cdli_pseudo_labels.py and/or line_editor/to_training.py: CDLI faces labelled from transliteration-confirmed predictions, added on top of the other faces (after --faces-list) with their own tablet split')
+    ap.add_argument('--cdli-val-frac', type=float, default=0.1, help='share of the --cdli-faces tablets held for validation')
+    ap.add_argument('--cdli-repeat', type=int, default=1, help='list each --cdli-faces training face this many times, to weigh a small set up')
     ap.add_argument('--plot-every', type=int, default=0, help='also redraw the training graphs every N epochs while running (0 = only at the end)')
     a = ap.parse_args(); torch.manual_seed(a.seed); np.random.seed(a.seed); dev = 'cuda' if torch.cuda.is_available() else 'cpu'; os.makedirs(a.out, exist_ok=True)
     idx = build_index(min_cov=a.min_cov, include_oa=not a.no_oa, seed=a.seed, include_heidelberg=a.heidelberg, include_heights=a.heights); tr, va = idx['train'], idx['val']
@@ -64,7 +69,11 @@ def main():
         missing = sorted(f for f in want if f not in pool)
         if missing: raise SystemExit(f'{len(missing)} faces of {a.faces_list} are not in the data (first: {missing[:5]}); rebuild the data first')
         tr = [pool[f] for f, r in want.items() if r == 'train']; va = [pool[f] for f, r in want.items() if r == 'val']
-    if a.dry_run: tr, va = tr[:12], va[:3]
+    if a.cdli_faces:
+        ctr, cva = cdli_items(a.cdli_faces, a.cdli_val_frac, a.seed)
+        print(f'CDLI faces: {len(ctr)} train (x{a.cdli_repeat}), {len(cva)} val, from {" ".join(a.cdli_faces)}', flush=True)
+        tr = tr + ctr * a.cdli_repeat; va = va + cva
+    if a.dry_run: tr, va = tr[:12] + [it for it in tr if it['source'].startswith('cdli')][:2], va[:3] + [it for it in va if it['source'].startswith('cdli')][:1]
     write_faces(os.path.join(a.out, 'training_faces.csv'), tr, va)
     src = {}
     for it in tr: src[it['source']] = src.get(it['source'], 0) + 1
