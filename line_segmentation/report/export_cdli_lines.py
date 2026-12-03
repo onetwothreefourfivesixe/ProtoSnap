@@ -22,7 +22,8 @@ import os
 import shutil
 
 from line_segmentation.report.align_lines import count_signs
-from line_segmentation.report.pair_cdli_atf import MAIN_OBJECTS, parse_atf
+from line_segmentation.report.atf_unicode import SIGNLIST, add_columns
+from line_segmentation.report.pair_cdli_atf import LENGTH_FLAG_BELOW, MAIN_OBJECTS, ROLE_FLAG_MARGIN, parse_atf
 
 ROOT = 'tablet_data/cdli_priority_located'
 LIST = 'data/priority_located_no_online_text - priority_located_no_online_text.csv'
@@ -72,7 +73,8 @@ checked by eye.
 
 - `crops_atf.csv`: the direct link, one row per crop: `crop` (image), `line_id`, `p_number`, `atf_file`, `atf_row`
   (line number in that file, 1-based), `atf_line` (the line exactly as written there, with its number), `atf_label`,
-  `atf_surface` (or `(running text)`), `atf_text`, `clean`.
+  `atf_surface` (or `(running text)`), `atf_text`, `sign_names`, `atf_unicode`, `unicode_unmapped` (see below),
+  `clean`.
 - `tablets.csv`: one row per tablet with paired lines: `p_number`, `cdli_url`, `designation`, `museum_no`, `period`,
   `provenience`, `factgrid` (FactGrid item), `atf_status`, `atf_quality` (draft, pseudo, or empty when the list gives
   no status), `atf_lines` (lines of the main object), `atf_lines_sides` (of them on obverse and reverse, or running
@@ -89,9 +91,19 @@ checked by eye.
   `column` (1, 2 on sides read in columns, else empty),
   `crop`, `polygon` and `baseline` (in the view's pixels), `polygon_photo` and `baseline_photo` (in the CDLI
   photograph's pixels), `angle_deg`, `score` (model confidence, 0-1), `atf_label` (line number in the transliteration),
-  `atf_surface`, `atf_text`, `atf_signs` (signs counted in `atf_text`), `pairing`, `align_margin`, `fragments` (how
-  many predicted lines share this transliteration line), `status`, `qa`, `clean`, `atf_quality`.
+  `atf_surface`, `atf_text`, `sign_names`, `atf_unicode`, `unicode_unmapped`, `atf_signs` (signs counted in
+  `atf_text`), `pairing`, `align_margin`, `fragments` (how many predicted lines share this transliteration line),
+  `status`, `qa`, `clean`, `atf_quality`.
 - `atf/<p_number>.atf`: the whole transliteration as supplied, with its own line numbers.
+
+Sign names and Unicode (`sign_names`, `atf_unicode`): `atf_text` converted sign by sign
+(line_segmentation/report/atf_unicode.py), words kept: names joined by `-` (`|UD×(U.U.U)| ŠE-KIN-TAR`), Unicode signs
+of a word written together (`𒌗 𒊺𒆥𒋻`); determinatives are signs; unread signs stay `x` (name `X`), gaps `…`. Values
+are looked up in the CDLI value list `OSL_vs_CDLI_signlist - proposed_signlist.csv` first, then in eBL's value-to-sign
+table; numerals `n(unit)` become Unicode numeric signs where Unicode has them. A sign that cannot be converted stays in
+transliteration in `atf_unicode` and is listed in `unicode_unmapped` ({unicode_rate} of signs converted; most of the
+rest are Akkadian words written out whole in the edition, which cannot be split into signs). This is a reading aid
+generated from the transliteration, not a collation of the tablet.
 - `provenance.json`: model, weights checksum, segmentation and pairing settings, code version.
 
 ## Use and licence
@@ -226,6 +238,8 @@ def main():
     write('tablets.csv', out_tabs)
     write('sides.csv', out_sides)
     write('lines.csv', out_lines)
+    uni = [add_columns(os.path.join(a.out, fn)) for fn in ('crops_atf.csv', 'lines.csv')]
+    unicode_rate = f'{1 - uni[1][2] / max(1, uni[1][1]):.1%}' if uni[1] else 'n/a'
 
     def finite(o):
         if isinstance(o, float) and not math.isfinite(o):
@@ -238,14 +252,18 @@ def main():
     prov = dict(exported=datetime.date.today().isoformat(), clean_only=a.clean_only, min_coverage=a.min_coverage,
                 segmenter={k: seg['segmenter'][k] for k in ('name', 'version_or_commit')},
                 segmentation_settings=finite(seg['settings']), pairs=a.pairs, list=os.path.basename(a.list), until=a.until,
-                pairing=dict(aligner='line_segmentation/report/align_lines.align (defaults)', length_flag_below=-0.15))
+                pairing=dict(aligner='line_segmentation/report/align_lines.align (defaults)',
+                             length_flag_below=LENGTH_FLAG_BELOW, role_flag_margin=ROLE_FLAG_MARGIN),
+                unicode=dict(converter='line_segmentation/report/atf_unicode.py', signlist=os.path.basename(SIGNLIST),
+                             fallback='eBL signs_snippets_metadata value -> sign name', converted=unicode_rate))
     json.dump(prov, open(os.path.join(a.out, 'provenance.json'), 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
     weights = seg['segmenter']['version_or_commit'].split('weights ')[-1].split(' (')[0]
     with open(os.path.join(a.out, 'README.md'), 'w', encoding='utf-8') as f:
         f.write(README.format(n_lines=len(out_lines), n_sides=len(out_sides), n_tablets=len(out_tabs),
                               n_clean=sum(l['clean'] for l in out_lines), date=prov['exported'], n_list=n_list,
                               min_cov=a.min_coverage, n_full=sum(t['coverage'] >= 1 for t in out_tabs),
-                              until=a.until, n_photo=sum(1 for t in tabs.values() if t['photo']), weights=weights))
+                              until=a.until, n_photo=sum(1 for t in tabs.values() if t['photo']), weights=weights,
+                              unicode_rate=unicode_rate))
     if not a.no_zip:
         shutil.make_archive(a.out, 'zip', os.path.dirname(a.out), os.path.basename(a.out))
     size = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(a.out) for f in fs)

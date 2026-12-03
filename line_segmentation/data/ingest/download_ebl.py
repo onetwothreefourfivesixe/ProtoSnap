@@ -2,7 +2,10 @@
 skipped. Run from the repo root.
 
   python -m line_segmentation.data.ingest.download_ebl [--scripts NA OB] [--annotations-dump annotations_11.09.2026/annotations_11.09.2026.json]
-      [--min-boxes 50] [--limit N] [--dry-run]
+      [--min-boxes 50] [--tablets list.txt] [--limit N] [--dry-run]
+
+With LINECROP_DATA_ROOT set (line_segmentation/paths.py) everything, manifest included, goes under that root instead,
+e.g. the multi-column set: LINECROP_DATA_ROOT=tablet_data/ebl_columns ... --tablets tablet_data/ebl_columns/tablets.txt
 
 Candidates and their script come from data/ebl/signs_snippets_metadata.json (majority script of a tablet's snippets).
 Without --annotations-dump: tablets with at least one line-labelled snippet, densest first, and the boxes are fetched
@@ -17,7 +20,7 @@ from line_segmentation.paths import EBL
 import argparse, json, csv, os, sys, time, collections, urllib.parse, urllib.request, urllib.error
 API = 'https://www.ebl.lmu.de/api/fragments/'
 OUT = EBL
-HEADERS = {'User-Agent': 'ProtoSnap-research (contact: edwardxuming.lin@gmail.com)'}
+HEADERS = {'User-Agent': 'ProtoSnap-research'}
 
 def get(url, binary=False, tries=3):
     for i in range(tries):
@@ -37,6 +40,8 @@ def main():
     ap.add_argument('--scripts', nargs='+', default=['NA', 'OB'], help='snippet-metadata script codes to download, e.g. NA OB OA NB')
     ap.add_argument('--annotations-dump', default=None, help='eBL annotation export (JSON lines); boxes are read from it instead of the API')
     ap.add_argument('--min-boxes', type=int, default=50, help='with --annotations-dump: minimum boxes with a line path')
+    ap.add_argument('--tablets', default=None, help='file with one eBL fragment number per line: download exactly these '
+                    '(any script; boxes from --annotations-dump when given, else the API); --scripts and --min-boxes are ignored')
     ap.add_argument('--limit', type=int, default=None); ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args(); scripts = set(a.scripts)
     meta = json.load(open('data/ebl/signs_snippets_metadata.json'))
@@ -45,13 +50,21 @@ def main():
         t = tabs[x['tabletNumber']]; t['lab'] += x['label'] != '[]'; t['script'][x['script']] += 1
     script_of = {t: v['script'].most_common(1)[0][0] for t, v in tabs.items()}
     dump = {}
+    wanted = [l.strip() for l in open(a.tablets, encoding='utf-8') if l.strip()] if a.tablets else None
+    if wanted:
+        script_of.update({t: script_of.get(t) or 'unknown' for t in wanted})
     if a.annotations_dump:
         for l in open(a.annotations_dump, encoding='utf-8'):
             if not l.strip(): continue
             rec = json.loads(l); n = sum(1 for x in rec.get('annotations', []) if (x.get('data') or {}).get('path'))
-            if n >= a.min_boxes and script_of.get(rec['fragmentNumber']) in scripts:
+            keep = rec['fragmentNumber'] in wanted if wanted else (n >= a.min_boxes and script_of.get(rec['fragmentNumber']) in scripts)
+            if keep:
                 rec.pop('_id', None); dump[rec['fragmentNumber']] = (n, rec)
         cands = [(t, script_of[t], n) for t, (n, _) in dump.items()]
+        if wanted:
+            cands += [(t, script_of[t], 0) for t in wanted if t not in dump]
+    elif wanted:
+        cands = [(t, script_of[t], tabs[t]['lab'] if t in tabs else 0) for t in wanted]
     else:
         cands = [(t, script_of[t], v['lab']) for t, v in tabs.items() if v['lab'] > 0 and script_of[t] in scripts]
     cands.sort(key=lambda c: -c[2])           # densest annotations first
